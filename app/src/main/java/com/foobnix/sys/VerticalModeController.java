@@ -28,6 +28,7 @@ import com.foobnix.pdf.info.ExtUtils;
 import com.foobnix.pdf.info.PageUrl;
 import com.foobnix.pdf.info.R;
 import com.foobnix.pdf.info.model.AnnotationType;
+import com.foobnix.pdf.info.OutlineHelper;
 import com.foobnix.pdf.info.model.OutlineLinkWrapper;
 import com.foobnix.pdf.info.view.MyProgressDialog;
 import com.foobnix.pdf.info.widget.PrefDialogs;
@@ -190,6 +191,121 @@ public class VerticalModeController extends DocumentController {
     public void clearSelectedText() {
         EventBus.getDefault().post(new MessagePageXY(MessagePageXY.TYPE_HIDE));
         ctr.getDocumentController().clearSelectedText();
+    }
+
+    /**
+     * Word-by-word TTS reading: mark the word currently being spoken so the
+     * page renderer draws its selection rectangle (EventDraw.drawSelectedText).
+     * The exact rectangle comes with the event - it was captured from the same
+     * word boxes the TTS aligns against, so no page re-read is needed (the old
+     * index lookup used to fail for reflowed books, where the TTS service and
+     * the viewer paginate differently).
+     */
+    @Override
+    public void highlightTTSWord(final int page, final int wordIndex, final android.graphics.RectF rect) {
+        highlightTTSWord(page, wordIndex, rect, null);
+    }
+
+    @Override
+    public void highlightTTSWord(final int page, final int wordIndex, final android.graphics.RectF rect,
+                                 final java.util.List<android.graphics.RectF> sentenceRects) {
+        try {
+            if (ctr == null || ctr.getDocumentModel() == null || ctr.getDocumentController() == null) {
+                android.util.Log.i("TtsDiag",
+                        "tts word DRAW vertical SKIP: no document model, idx=" + wordIndex);
+                return;
+            }
+            final Page p = ctr.getDocumentModel().getPageByDocIndex(page);
+            if (p == null || p.selectedText == null) {
+                android.util.Log.i("TtsDiag",
+                        "tts word DRAW vertical SKIP: page not loaded, page=" + page + " idx=" + wordIndex);
+                return;
+            }
+            if (wordIndex < 0) {
+                boolean hadAny = !p.selectedText.isEmpty()
+                        || p.ttsActiveWordRect != null
+                        || (p.ttsSentenceRects != null && !p.ttsSentenceRects.isEmpty());
+                p.selectedText.clear();
+                if (p.ttsSentenceRects != null) {
+                    p.ttsSentenceRects.clear();
+                }
+                p.ttsActiveWordRect = null;
+                if (hadAny) {
+                    ctr.getDocumentController().redrawView();
+                }
+                return;
+            }
+            TextWord found = null;
+            if (rect != null) {
+                found = new TextWord();
+                found.set(rect.left, rect.top, rect.right, rect.bottom);
+            } else {
+                // fallback: find the word by its flat index
+                TextWord[][] texts = null;
+                if (ctr.getDecodeService() != null) {
+                    texts = ctr.getDecodeService().getTextForPage(page);
+                }
+                if (texts == null) {
+                    return;
+                }
+                int k = 0;
+                // the flat order must match the one the TTS service built
+                // (skipping null/empty words)
+                for (final TextWord[] line : texts) {
+                    if (line == null) {
+                        continue;
+                    }
+                    for (final TextWord w : line) {
+                        if (w == null || TxtUtils.isEmpty(w.getWord())) {
+                            continue;
+                        }
+                        if (k == wordIndex) {
+                            found = w;
+                            break;
+                        }
+                        k++;
+                    }
+                    if (found != null) {
+                        break;
+                    }
+                }
+            }
+            if (found == null) {
+                android.util.Log.i("TtsDiag",
+                        "tts word DRAW vertical SKIP: no box, page=" + page + " idx=" + wordIndex);
+                return;
+            }
+            // Clear stale TTS highlight on adjacent loaded pages when advancing pages
+            Page[] allPages = ctr.getDocumentModel().getPages();
+            if (allPages != null) {
+                for (final Page other : allPages) {
+                    if (other != null && other != p && (other.ttsActiveWordRect != null
+                            || (other.ttsSentenceRects != null && !other.ttsSentenceRects.isEmpty()))) {
+                        other.ttsActiveWordRect = null;
+                        if (other.ttsSentenceRects != null) {
+                            other.ttsSentenceRects.clear();
+                        }
+                        other.selectedText.clear();
+                    }
+                }
+            }
+            p.selectedText.clear();
+            p.selectedText.add(found);
+            p.ttsActiveWordRect = new android.graphics.RectF(found);
+            p.ttsSentenceRects.clear();
+            if (sentenceRects != null) {
+                for (android.graphics.RectF sr : sentenceRects) {
+                    if (sr != null) {
+                        p.ttsSentenceRects.add(new android.graphics.RectF(sr));
+                    }
+                }
+            }
+            ctr.getDocumentController().redrawView();
+            android.util.Log.i("TtsDiag",
+                    "tts word DRAW vertical: page=" + page + " idx=" + wordIndex + " rect=" + found);
+        } catch (Throwable e) {
+            LOG.e(e);
+        }
     }
 
     @Override
@@ -926,7 +1042,9 @@ public class VerticalModeController extends DocumentController {
 
 
         outline = (ArrayList<OutlineLinkWrapper>) CacheZipUtils.loadJavaCache(getCurrentBook());
-        if (outline != null) {
+        // An empty cached outline (books without PDF bookmarks) must be rebuilt:
+        // the contents dialog may fill it from the printed Contents pages.
+        if (outline != null && !outline.isEmpty()) {
             resultWrapper.onResultRecive(outline);
             return;
         }
@@ -963,6 +1081,11 @@ public class VerticalModeController extends DocumentController {
                         LOG.e(e);
                     }
                 }
+                if (outline.isEmpty()) {
+                    outline = new ArrayList<OutlineLinkWrapper>(
+                            OutlineHelper.buildSyntheticOutline(VerticalModeController.this));
+                }
+
                 CacheZipUtils.savaJavaCache(outline, getCurrentBook());
                 resultWrapper.onResultRecive(outline);
                 return true;

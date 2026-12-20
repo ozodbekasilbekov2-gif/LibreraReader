@@ -808,6 +808,25 @@ public class DragingDialogs {
         dialog.show("MovePage");
     }
 
+    /**
+     * Material switch look for the TTS toggles: the checked track/thumb take
+     * the app accent color, the unchecked ones stay neutral. The dialog runs
+     * under a framework theme (no colorControlActivated), so an explicit tint
+     * is what makes them read as proper Android switches instead of flat
+     * grey pills.
+     */
+    private static void tintTtsSwitch(final androidx.appcompat.widget.SwitchCompat sw) {
+        final int accent = AppState.get().tintThemeColor;
+        final android.content.res.ColorStateList thumb = new android.content.res.ColorStateList(
+                new int[][]{ {android.R.attr.state_checked}, {} },
+                new int[]{ accent, 0xFFF1F1F1 });
+        final android.content.res.ColorStateList track = new android.content.res.ColorStateList(
+                new int[][]{ {android.R.attr.state_checked}, {} },
+                new int[]{ (accent & 0x00FFFFFF) | 0x50000000, 0x33000000 });
+        sw.setThumbTintList(thumb);
+        sw.setTrackTintList(track);
+    }
+
     public static void dialogTextToSpeech(final FrameLayout anchor, final DocumentController controller) {
         if (controller == null) {
             return;
@@ -822,12 +841,9 @@ public class DragingDialogs {
             return;
         }
 
-        if (TTSEngine.get().hasNoEngines()) {
-            Urls.openTTS(controller.getActivity());
-            return;
-        }
 
-        DragingPopup dialog = new DragingPopup(R.string.text_to_speech, anchor, 300, 480) {
+
+        DragingPopup dialog = new DragingPopup(R.string.text_to_speech, anchor, 310, 560) {
             @Override @SuppressLint("NewApi") public View getContentView(LayoutInflater inflater) {
 
                 final Activity activity = controller.getActivity();
@@ -867,35 +883,200 @@ public class DragingDialogs {
 
                 final TextView ttsPage = view.findViewById(R.id.ttsPage);
 
-                final TextView textEngine = view.findViewById(R.id.ttsEngine);
+                final View ttsOpenVoiceStudioBtn = view.findViewById(R.id.ttsOpenVoiceStudioBtn);
+                final TextView ttsCurrentVoiceSummary = view.findViewById(R.id.ttsCurrentVoiceSummary);
+                final Runnable refreshVoiceSummary = new Runnable() {
+                    @Override public void run() {
+                        if (ttsCurrentVoiceSummary != null) {
+                            ttsCurrentVoiceSummary.setText(com.foobnix.tts.VoiceSelectorDialog.getActivePersonaLabel(activity));
+                        }
+                    }
+                };
+                refreshVoiceSummary.run();
+                if (ttsOpenVoiceStudioBtn != null) {
+                    ttsOpenVoiceStudioBtn.setOnClickListener(new OnClickListener() {
+                        @Override public void onClick(View v) {
+                            com.foobnix.tts.VoiceSelectorDialog.show(activity, controller, new Runnable() {
+                                @Override public void run() {
+                                    refreshVoiceSummary.run();
+                                }
+                            });
+                        }
+                    });
+                }
+
+                final androidx.appcompat.widget.SwitchCompat ttsWordHighlightSwitch = view
+                        .findViewById(R.id.ttsWordHighlightSwitch);
+                ttsWordHighlightSwitch.setChecked(AppState.get().ttsWordHighlight);
+                tintTtsSwitch(ttsWordHighlightSwitch);
+                ttsWordHighlightSwitch.setOnCheckedChangeListener(new android.widget.CompoundButton.OnCheckedChangeListener() {
+                    @Override public void onCheckedChanged(android.widget.CompoundButton buttonView, boolean isChecked) {
+                        AppState.get().ttsWordHighlight = isChecked;
+                        AppState.get().save(activity);
+                        if (!isChecked) {
+                            // remove the highlight already drawn on the page
+                            org.greenrobot.eventbus.EventBus.getDefault()
+                                    .post(new com.foobnix.tts.MessageTTSWord(AppSP.get().lastBookPage, -1));
+                        }
+                    }
+                });
+
+                // ---- smart page-text cleanup switch (local, no models):
+                // abbreviations -> full words, numbers -> speech friendly
+                // text, junk lines (watermarks, page numbers) dropped ----
+
+                final androidx.appcompat.widget.SwitchCompat ttsCleanTextSwitch = view
+                        .findViewById(R.id.ttsCleanTextSwitch);
+                ttsCleanTextSwitch.setChecked(AppState.get().ttsCleanText);
+                tintTtsSwitch(ttsCleanTextSwitch);
+                ttsCleanTextSwitch.setOnCheckedChangeListener(new android.widget.CompoundButton.OnCheckedChangeListener() {
+                    @Override public void onCheckedChanged(android.widget.CompoundButton buttonView, boolean isChecked) {
+                        AppState.get().ttsCleanText = isChecked;
+                        AppState.get().save(activity);
+                    }
+                });
+
+                // ---- Edge TTS + Gemma page preparation + custom Gemma reading prompt ----
+                final androidx.appcompat.widget.SwitchCompat ttsEdgeAiSwitch = view
+                        .findViewById(R.id.ttsEdgeAiSwitch);
+                final View ttsGemmaBlock = view.findViewById(R.id.ttsGemmaBlock);
+                final androidx.appcompat.widget.SwitchCompat ttsGemmaSwitch = view
+                        .findViewById(R.id.ttsGemmaSwitch);
+                final View ttsGemmaPromptContainer = view.findViewById(R.id.ttsGemmaPromptContainer);
+                final EditText ttsGemmaPromptInput = view.findViewById(R.id.ttsGemmaPromptInput);
+
+                final Runnable updateEdgeGemmaVisibility = new Runnable() {
+                    @Override public void run() {
+                        boolean edgeOn = AppState.get().ttsUseEdgeAi;
+                        boolean gemmaOn = AppState.get().ttsUseGemma;
+                        ttsGemmaBlock.setVisibility(edgeOn ? View.VISIBLE : View.GONE);
+                        ttsGemmaPromptContainer.setVisibility((edgeOn && gemmaOn) ? View.VISIBLE : View.GONE);
+                    }
+                };
+
+                final Runnable syncFromVoiceStudio = new Runnable() {
+                    @Override public void run() {
+                        refreshVoiceSummary.run();
+                        ttsEdgeAiSwitch.setChecked(AppState.get().ttsUseEdgeAi);
+                        ttsGemmaSwitch.setChecked(AppState.get().ttsUseGemma);
+                        String promptNow = AppState.get().ttsGemmaPrompt == null ? "" : AppState.get().ttsGemmaPrompt;
+                        if (!promptNow.equals(ttsGemmaPromptInput.getText().toString())) {
+                            ttsGemmaPromptInput.setText(promptNow);
+                        }
+                        updateEdgeGemmaVisibility.run();
+                    }
+                };
+                if (ttsOpenVoiceStudioBtn != null) {
+                    ttsOpenVoiceStudioBtn.setOnClickListener(new OnClickListener() {
+                        @Override public void onClick(View v) {
+                            com.foobnix.tts.VoiceSelectorDialog.show(activity, controller, syncFromVoiceStudio);
+                        }
+                    });
+                }
+
+                ttsEdgeAiSwitch.setChecked(AppState.get().ttsUseEdgeAi);
+                tintTtsSwitch(ttsEdgeAiSwitch);
+                ttsGemmaSwitch.setChecked(AppState.get().ttsUseGemma);
+                tintTtsSwitch(ttsGemmaSwitch);
+                updateEdgeGemmaVisibility.run();
+
+                ttsEdgeAiSwitch.setOnCheckedChangeListener(new android.widget.CompoundButton.OnCheckedChangeListener() {
+                    @Override public void onCheckedChanged(android.widget.CompoundButton buttonView, boolean isChecked) {
+                        AppState.get().ttsUseEdgeAi = isChecked;
+                        AppState.get().save(activity);
+                        com.foobnix.tts.TTSService.clearEdgeResumeStateStatic();
+                        updateEdgeGemmaVisibility.run();
+                        TTSEngine.get().stop();
+                    }
+                });
+
+                ttsGemmaSwitch.setOnCheckedChangeListener(new android.widget.CompoundButton.OnCheckedChangeListener() {
+                    @Override public void onCheckedChanged(android.widget.CompoundButton buttonView, boolean isChecked) {
+                        AppState.get().ttsUseGemma = isChecked;
+                        AppState.get().save(activity);
+                        com.foobnix.tts.GemmaPageReader.clearCache();
+                        com.foobnix.tts.TTSService.clearEdgeResumeStateStatic();
+                        updateEdgeGemmaVisibility.run();
+                        if (!isChecked) {
+                            Keyboards.close(ttsGemmaPromptInput);
+                        }
+                        TTSEngine.get().stop();
+                    }
+                });
+
+                ttsGemmaPromptInput.setText(AppState.get().ttsGemmaPrompt == null ? "" : AppState.get().ttsGemmaPrompt);
+                ttsGemmaPromptInput.addTextChangedListener(new SmallTextWatcher() {
+                    @Override public void onTextChanged(String text) {
+                        AppState.get().ttsGemmaPrompt = text == null ? "" : text;
+                        com.foobnix.tts.GemmaPageReader.clearCache();
+                        com.foobnix.tts.TTSService.clearEdgeResumeStateStatic();
+                    }
+                });
+
+                final int chipColor = TintUtil.isLightSurface(activity, android.R.attr.colorBackground)
+                        ? TintUtil.color : MagicHelper.getTextOrIconColor();
+                final TextView presetDefault = view.findViewById(R.id.ttsGemmaPresetDefault);
+                final TextView presetPhysics = view.findViewById(R.id.ttsGemmaPresetPhysics);
+                final TextView presetEinstein = view.findViewById(R.id.ttsGemmaPresetEinstein);
+                final TextView presetStory = view.findViewById(R.id.ttsGemmaPresetStoryteller);
+                for (TextView chip : new TextView[]{presetDefault, presetPhysics, presetEinstein, presetStory}) {
+                    if (chip != null) {
+                        chip.setTextColor(chipColor);
+                        TintUtil.asLinkButton(chip, 0);
+                    }
+                }
+                if (presetDefault != null) {
+                    presetDefault.setOnClickListener(new OnClickListener() {
+                        @Override public void onClick(View v) {
+                            ttsGemmaPromptInput.setText("");
+                            AppState.get().ttsGemmaPrompt = "";
+                            AppState.get().save(activity);
+                            com.foobnix.tts.GemmaPageReader.clearCache();
+                        }
+                    });
+                }
+                if (presetPhysics != null) {
+                    presetPhysics.setOnClickListener(new OnClickListener() {
+                        @Override public void onClick(View v) {
+                            String p = controller.getString(R.string.tts_gemma_preset_physics_prompt);
+                            ttsGemmaPromptInput.setText(p);
+                            ttsGemmaPromptInput.setSelection(p.length());
+                            AppState.get().ttsGemmaPrompt = p;
+                            AppState.get().save(activity);
+                            com.foobnix.tts.GemmaPageReader.clearCache();
+                        }
+                    });
+                }
+                if (presetEinstein != null) {
+                    presetEinstein.setOnClickListener(new OnClickListener() {
+                        @Override public void onClick(View v) {
+                            String p = controller.getString(R.string.tts_gemma_preset_einstein_prompt);
+                            ttsGemmaPromptInput.setText(p);
+                            ttsGemmaPromptInput.setSelection(p.length());
+                            AppState.get().ttsGemmaPrompt = p;
+                            AppState.get().save(activity);
+                            com.foobnix.tts.GemmaPageReader.clearCache();
+                        }
+                    });
+                }
+                if (presetStory != null) {
+                    presetStory.setOnClickListener(new OnClickListener() {
+                        @Override public void onClick(View v) {
+                            String p = controller.getString(R.string.tts_gemma_preset_storyteller_prompt);
+                            ttsGemmaPromptInput.setText(p);
+                            ttsGemmaPromptInput.setSelection(p.length());
+                            AppState.get().ttsGemmaPrompt = p;
+                            AppState.get().save(activity);
+                            com.foobnix.tts.GemmaPageReader.clearCache();
+                        }
+                    });
+                }
 
                 final TextView timerTime = view.findViewById(R.id.timerTime);
 
                 final TextView timerStart = view.findViewById(R.id.timerStart);
                 final TextView ttsPlayMusicFile = view.findViewById(R.id.ttsPlayMusicFile);
                 ttsPlayMusicFile.setText("▶ " + ttsPlayMusicFile.getText());
-
-                view.findViewById(R.id.onHelp).setOnClickListener(new OnClickListener() {
-                    @Override public void onClick(final View v) {
-                        MyPopupMenu menu = new MyPopupMenu(v);
-                        for (final String key : AppState.TTS_ENGINES.keySet()) {
-                            menu.getMenu().add(key).setOnMenuItemClickListener(new OnMenuItemClickListener() {
-                                @Override public boolean onMenuItemClick(MenuItem item) {
-                                    String value = AppState.TTS_ENGINES.get(key);
-                                    String play = value.replace("https://play.google.com/store/apps/details?",
-                                                                "market://details?");
-                                    try {
-                                        Urls.open(v.getContext(), play);
-                                    } catch (Exception e) {
-                                        Urls.open(v.getContext(), value);
-                                    }
-                                    return false;
-                                }
-                            });
-                        }
-                        menu.show();
-                    }
-                });
 
                 final TTSControlsView tts = view.findViewById(R.id.ttsActive);
                 tts.setBackgroundColor(Color.TRANSPARENT);
@@ -909,8 +1090,6 @@ public class DragingDialogs {
 
                 TextView ttsSkeakToFile = view.findViewById(R.id.ttsSkeakToFile);
 
-                final TextView ttsLang = view.findViewById(R.id.ttsLang);
-                // TxtUtils.underlineTextView(ttsLang);
 
                 final TextView ttsPauseDuration = view.findViewById(R.id.ttsPauseDuration);
                 if (AppState.get().ttsPauseDuration > 1000) {
@@ -956,7 +1135,6 @@ public class DragingDialogs {
                     }
                 });
 
-                ttsLang.setVisibility(TxtUtils.visibleIf(Build.VERSION.SDK_INT >= 21));
 
                 timerTime.setText(
                         AppState.get().ttsTimer + " " + controller.getString(R.string.minutes).toLowerCase(Locale.US));
@@ -1011,40 +1189,41 @@ public class DragingDialogs {
                 ttsPage.setVisibility(View.GONE);
                 timerStart.setVisibility(View.GONE);
 
-                TTSEngine.get().getTTS(new OnInitListener() {
-                    @Override public void onInit(int status) {
-                        textEngine.setText(TTSEngine.get().getCurrentEngineName());
-                        ttsLang.setText(TTSEngine.get().getCurrentLang());
-                        TxtUtils.bold(ttsLang);
+                final androidx.appcompat.widget.SwitchCompat ttsBgMusicSwitch =
+                        view.findViewById(R.id.ttsBgMusicSwitch);
+                final CustomSeek seekBgMusicVolume = view.findViewById(R.id.seekBgMusicVolume);
+                if (ttsBgMusicSwitch != null) {
+                    ttsBgMusicSwitch.setChecked(AppState.get().ttsBgMusicEnabled);
+                    tintTtsSwitch(ttsBgMusicSwitch);
+                    if (seekBgMusicVolume != null) {
+                        seekBgMusicVolume.setVisibility(AppState.get().ttsBgMusicEnabled ? View.VISIBLE : View.GONE);
                     }
-                });
-
-                controller.runTimer(1000, new Runnable() {
-                    @Override public void run() {
-                        textEngine.setText(TTSEngine.get().getCurrentEngineName());
-                        ttsLang.setText(TTSEngine.get().getCurrentLang());
-                        TxtUtils.bold(ttsLang);
-                    }
-                });
-
-                textEngine.setText(TTSEngine.get().getCurrentEngineName());
-                ttsLang.setText(TTSEngine.get().getCurrentLang());
-                TxtUtils.bold(ttsLang);
-
-                View ttsSettings = view.findViewById(R.id.ttsSettings);
-                textEngine.setOnClickListener((v) -> ttsSettings.performClick());
-                ttsLang.setOnClickListener((v) -> ttsSettings.performClick());
-
-                TxtUtils.underlineTextView(ttsSettings).setOnClickListener(new OnClickListener() {
-                    @Override public void onClick(View v) {
-                        try {
-                            TTSService.openSettingsIntent(activity);
-                        } catch (Exception e) {
-                            Toast.makeText(activity, e.getMessage(), Toast.LENGTH_LONG).show();
-                            LOG.e(e);
+                    ttsBgMusicSwitch.setOnCheckedChangeListener(new android.widget.CompoundButton.OnCheckedChangeListener() {
+                        @Override public void onCheckedChanged(android.widget.CompoundButton buttonView, boolean isChecked) {
+                            AppState.get().ttsBgMusicEnabled = isChecked;
+                            if (isChecked && com.foobnix.tts.NarratorMusicCatalog.MODE_OFF.equalsIgnoreCase(AppState.get().ttsBgMusicMode)) {
+                                AppState.get().ttsBgMusicMode = com.foobnix.tts.NarratorMusicCatalog.MODE_AUTO;
+                            }
+                            if (seekBgMusicVolume != null) {
+                                seekBgMusicVolume.setVisibility(isChecked ? View.VISIBLE : View.GONE);
+                            }
+                            com.foobnix.tts.NarratorMusicCatalog.Player.get().refreshFromSettings();
+                            AppState.get().save(activity);
                         }
-                    }
-                });
+                    });
+                }
+                if (seekBgMusicVolume != null) {
+                    seekBgMusicVolume.init(5, 100, Math.max(5, Math.min(100, Math.round(AppState.get().ttsBgMusicVolume * 100f))));
+                    seekBgMusicVolume.setStep(5);
+                    seekBgMusicVolume.setOnSeekChanged(new IntegerResponse() {
+                        @Override public boolean onResultRecive(int result) {
+                            AppState.get().ttsBgMusicVolume = Math.max(5, Math.min(100, result)) / 100f;
+                            com.foobnix.tts.NarratorMusicCatalog.Player.get().refreshFromSettings();
+                            AppState.get().save(activity);
+                            return false;
+                        }
+                    });
+                }
 
                 final CustomSeek seekBarSpeed = view.findViewById(R.id.seekBarSpeed);
                 seekBarSpeed.init(0, 600, (int) (AppState.get().ttsSpeed * 100));
@@ -1120,13 +1299,33 @@ public class DragingDialogs {
 
                                                                   AppState.get().ttsPitch = (float) 1.0;
                                                                   AppState.get().ttsSpeed = (float) 1.0;
+                                                                  AppState.get().ttsUseEdgeAi = true;
+                                                                  AppState.get().ttsUseGemma = true;
+                                                                  AppState.get().ttsEdgeVoice = "";
+                                                                  AppState.get().ttsActivePersonaId = com.foobnix.tts.GemmaVoicePersona.ID_CLASSIC_BOOK;
+                                                                  AppState.get().ttsGemmaPrompt = "";
+                                                                  AppState.get().ttsBgMusicEnabled = true;
+                                                                  AppState.get().ttsBgMusicMode = com.foobnix.tts.NarratorMusicCatalog.MODE_AUTO;
+                                                                  AppState.get().ttsBgMusicVolume = 0.45f;
+                                                                  ttsEdgeAiSwitch.setChecked(true);
+                                                                  ttsGemmaSwitch.setChecked(true);
+                                                                  if (ttsBgMusicSwitch != null) {
+                                                                      ttsBgMusicSwitch.setChecked(true);
+                                                                  }
+                                                                  if (seekBgMusicVolume != null) {
+                                                                      seekBgMusicVolume.reset(45);
+                                                                      seekBgMusicVolume.setVisibility(View.VISIBLE);
+                                                                  }
+                                                                  ttsGemmaPromptInput.setText("");
+                                                                  refreshVoiceSummary.run();
+                                                                  updateEdgeGemmaVisibility.run();
+                                                                  com.foobnix.tts.GemmaPageReader.clearCache();
+                                                                  AppState.get().save(activity);
 
                                                                   TTSEngine.get().shutdown();
                                                                   TTSEngine.get().getTTS();
 
-                                                                  textEngine.setText(TTSEngine.get()
-                                                                                              .getCurrentEngineName());
-                                                                  ttsLang.setText(TTSEngine.get().getCurrentLang());
+
                                                                   // TxtUtils.underlineTextView(textEngine);
 
                                                                   AppState.get().ttsSentecesDivs =
@@ -1136,6 +1335,15 @@ public class DragingDialogs {
                                                           });
                                 return false;
                             });
+                titlePopupMenu.getMenu()
+                              .add(controller.getString(R.string.tts_clear_page_cache))
+                              .setOnMenuItemClickListener(item -> {
+                                  TTSEngine.get().stop();
+                                  com.foobnix.tts.GemmaPageReader.clearCache();
+                                  com.foobnix.tts.TtsPageDiskCache.clearAll();
+                                  Toast.makeText(activity, R.string.tts_page_cache_cleared, Toast.LENGTH_SHORT).show();
+                                  return false;
+                              });
                 //
 
                 CheckBox stopReadingOnCall = view.findViewById(R.id.stopReadingOnCall);
@@ -1464,6 +1672,7 @@ public class DragingDialogs {
         };
         dialog.setOnCloseListener(new Runnable() {
             @Override public void run() {
+                AppState.get().save(controller.getActivity());
                 controller.stopTimer();
             }
         });
@@ -1947,6 +2156,9 @@ public class DragingDialogs {
 
                         String text = editText.getText().toString().trim();
                         text = TxtUtils.replaceHTMLforTTS(text);
+                        if (AppState.get().ttsCleanText) {
+                            text = com.foobnix.tts.TtsTextCleaner.clean(text);
+                        }
                         text = text.replace(TxtUtils.TTS_PAUSE, "");
 
                         TTSEngine.get().speek(text);
@@ -1957,6 +2169,10 @@ public class DragingDialogs {
                     @Override public boolean onLongClick(View v) {
                         TTSEngine.get().stop();
                         String text = editText.getText().toString().trim();
+                        text = TxtUtils.replaceHTMLforTTS(text);
+                        if (AppState.get().ttsCleanText) {
+                            text = com.foobnix.tts.TtsTextCleaner.clean(text);
+                        }
                         TTSEngine.get().speek(text);
                         Toast.makeText(controller.getActivity(), text, Toast.LENGTH_SHORT).show();
                         return true;
@@ -1967,29 +2183,17 @@ public class DragingDialogs {
                     @Override public void onClick(View v) {
                         TTSEngine.get().stop();
                         AppSP.get().lastBookParagraph = 0;
+                        String anchorTxt = editText.getText().toString().trim();
+                        controller.clearSelectedText();
+                        closeDialog();
                         if (TTSService.isTTSGranted(controller.getActivity())) {
-                            if (!TTSService.isServiceRunning(TTSService.class, controller.getActivity())) {
-                                Intent intent = new Intent(LibreraApp.context, TTSService.class);
-                                intent.setAction("TTSService.ACTION_INIT");
-
-                                PendingIntent play = PendingIntent.getService(LibreraApp.context,
-                                                                              0,
-                                                                              intent,
-                                                                              PendingIntent.FLAG_IMMUTABLE);
-                                try {
-                                    play.send();
-                                } catch (Exception e) {
-                                    LOG.e(e);
-                                }
-                            } else {
-                                TTSService.playBookPage(controller.getCurentPageFirst1() - 1,
-                                                        controller.getCurrentBook().getPath(),
-                                                        editText.getText().toString().trim(),
-                                                        controller.getBookWidth(),
-                                                        controller.getBookHeight(),
-                                                        BookCSS.get().fontSizeSp,
-                                                        controller.getTitle());
-                            }
+                            TTSService.playBookPage(controller.getCurentPageFirst1() - 1,
+                                                    controller.getCurrentBook().getPath(),
+                                                    anchorTxt,
+                                                    controller.getBookWidth(),
+                                                    controller.getBookHeight(),
+                                                    BookCSS.get().fontSizeSp,
+                                                    controller.getTitle());
                         }
                     }
                 });
@@ -3169,6 +3373,7 @@ public class DragingDialogs {
                 final ListView contentList = view.findViewById(R.id.contentList);
                 contentList.setSelector(android.R.color.transparent);
                 contentList.setVerticalScrollBarEnabled(false);
+                contentList.setEmptyView(view.findViewById(R.id.contentEmptyText));
 
                 final Runnable showOutline = new Runnable() {
                     @Override public void run() {
@@ -6106,5 +6311,74 @@ public class DragingDialogs {
                 }
             }
         });
+    }
+
+    // ==================== system TTS voices ====================
+
+    /**
+     * Voice list of the SYSTEM engine: the installed Android TTS voices
+     * (every engine type offers its own voice list).
+     */
+    private static void openSystemVoicePicker(final Activity activity, final Runnable onDone) {
+        final android.os.Handler ui = new android.os.Handler(android.os.Looper.getMainLooper());
+        final int[] tries = {0};
+        final Runnable[] picker = new Runnable[1];
+        picker[0] = new Runnable() {
+            @Override public void run() {
+                if (!TTSEngine.get().isSystemTtsReady()) {
+                    // creating the engine starts its init; reopen when it is ready
+                    TTSEngine.get().getTTS(null);
+                    if (tries[0]++ < 10) {
+                        ui.postDelayed(picker[0], 700);
+                    } else {
+                        Toast.makeText(activity, R.string.tts_system_init_failed, Toast.LENGTH_SHORT)
+                             .show();
+                    }
+                    return;
+                }
+                final java.util.List<android.speech.tts.Voice> voices = TTSEngine.get()
+                                                                                 .listSystemVoices();
+                final java.util.List<String> labels = new java.util.ArrayList<String>();
+                final int defaultIdx = labels.size();
+                labels.add(activity.getString(R.string.tts_voice_default));
+                for (final android.speech.tts.Voice v : voices) {
+                    labels.add((v.getLocale() != null ? v.getLocale().getDisplayName() + " \u2014 " : "")
+                                       + v.getName()
+                                       + (v.isNetworkConnectionRequired() ? " (\u26a1)" : ""));
+                }
+                int checked = defaultIdx;
+                if (TxtUtils.isNotEmpty(AppState.get().ttsSystemVoice)) {
+                    for (int i = 0; i < voices.size(); i++) {
+                        if (voices.get(i).getName().equals(AppState.get().ttsSystemVoice)) {
+                            checked = defaultIdx + 1 + i;
+                            break;
+                        }
+                    }
+                }
+                android.app.AlertDialog.Builder b = new android.app.AlertDialog.Builder(activity);
+                b.setTitle(R.string.voice);
+                b.setSingleChoiceItems(labels.toArray(new String[labels.size()]), checked,
+                        new android.content.DialogInterface.OnClickListener() {
+                            @Override public void onClick(android.content.DialogInterface dialog,
+                                                          int which) {
+                                if (which == defaultIdx) {
+                                    AppState.get().ttsSystemVoice = "";
+                                    AppState.get().save(activity);
+                                    TTSEngine.get().applyVoiceSettings();
+                                    onDone.run();
+                                } else {
+                                    final android.speech.tts.Voice v = voices.get(which - defaultIdx - 1);
+                                    AppState.get().ttsSystemVoice = v.getName();
+                                    AppState.get().save(activity);
+                                    TTSEngine.get().applyVoiceSettings();
+                                    onDone.run();
+                                }
+                                dialog.dismiss();
+                            }
+                        });
+                b.show();
+            }
+        };
+        picker[0].run();
     }
 }

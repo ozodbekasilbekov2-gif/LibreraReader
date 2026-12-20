@@ -1,6 +1,9 @@
 package com.foobnix;
 
 import static com.foobnix.pdf.info.AppsConfig.SEARCH_FRAGMENT_WORKER_NAME;
+import com.foobnix.model.AppSP;
+import com.foobnix.model.AppProfile;
+import com.foobnix.model.AppState;
 
 import android.app.Application;
 import android.content.Context;

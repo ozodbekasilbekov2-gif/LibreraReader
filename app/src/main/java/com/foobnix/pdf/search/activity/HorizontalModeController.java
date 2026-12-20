@@ -24,6 +24,7 @@ import com.foobnix.pdf.info.ExtUtils;
 import com.foobnix.pdf.info.PageUrl;
 import com.foobnix.pdf.info.model.AnnotationType;
 import com.foobnix.pdf.info.model.BookCSS;
+import com.foobnix.pdf.info.OutlineHelper;
 import com.foobnix.pdf.info.model.OutlineLinkWrapper;
 import com.foobnix.pdf.info.wrapper.DocumentController;
 import com.foobnix.pdf.search.activity.msg.InvalidateMessage;
@@ -522,6 +523,75 @@ public abstract class HorizontalModeController extends DocumentController {
                 .post(new InvalidateMessage());
     }
 
+    /**
+     * Word-by-word TTS reading: reuse the search-highlight mechanism
+     * (PageImageState selected words) to mark the word being spoken.
+     * The exact rectangle comes with the event (captured from the same word
+     * boxes the TTS aligns against); the index is only a fallback.
+     */
+    @Override public void highlightTTSWord(final int page, final int wordIndex, final android.graphics.RectF rect) {
+        highlightTTSWord(page, wordIndex, rect, null);
+    }
+
+    @Override public void highlightTTSWord(final int page, final int wordIndex, final android.graphics.RectF rect,
+                                           final java.util.List<android.graphics.RectF> sentenceRects) {
+        try {
+            if (wordIndex < 0) {
+                PageImageState.get()
+                              .putWords(page, null);
+                PageImageState.get()
+                              .clearTtsHighlight();
+                EventBus.getDefault()
+                        .post(new InvalidateMessage());
+                return;
+            }
+            TextWord found = null;
+            if (rect != null) {
+                found = new TextWord();
+                found.set(rect.left, rect.top, rect.right, rect.bottom);
+            } else {
+                final TextWord[][] texts = getPageText(page);
+                if (texts == null) {
+                    return;
+                }
+                int k = 0;
+                for (final TextWord[] line : texts) {
+                    if (line == null) {
+                        continue;
+                    }
+                    for (final TextWord w : line) {
+                        if (w == null || TxtUtils.isEmpty(w.getWord())) {
+                            continue;
+                        }
+                        if (k == wordIndex) {
+                            found = w;
+                            break;
+                        }
+                        k++;
+                    }
+                    if (found != null) {
+                        break;
+                    }
+                }
+            }
+            if (found == null) {
+                return;
+            }
+            final List<TextWord> one = new ArrayList<TextWord>();
+            one.add(found);
+            PageImageState.get()
+                          .putWords(page, one);
+            PageImageState.get()
+                          .setTtsHighlight(page, found, sentenceRects);
+            EventBus.getDefault()
+                    .post(new InvalidateMessage());
+            android.util.Log.i("TtsDiag",
+                    "tts word DRAW horizontal: page=" + page + " idx=" + wordIndex + " rect=" + found);
+        } catch (Throwable e) {
+            LOG.e(e);
+        }
+    }
+
     @Override public void saveChanges(List<PointF> points, int color) {
         throw new RuntimeException("Not Implemented");
 
@@ -552,7 +622,9 @@ public abstract class HorizontalModeController extends DocumentController {
 
         if (outline == null) {
             outline = (ArrayList<OutlineLinkWrapper>) CacheZipUtils.loadJavaCache(getCurrentBook());
-            if (outline != null) {
+            // An empty cached outline (books without PDF bookmarks) must be rebuilt:
+            // the contents dialog may fill it from the printed Contents pages.
+            if (outline != null && !outline.isEmpty()) {
                 outlineResonse.onResultRecive(outline);
                 return;
             }
@@ -585,6 +657,11 @@ public abstract class HorizontalModeController extends DocumentController {
                                         new OutlineLinkWrapper(ol.getTitle(), "#" + page, ol.getLevel(), ol.linkUri));
                             }
                         }
+                    }
+
+                    if (outline.isEmpty()) {
+                        outline = new ArrayList<OutlineLinkWrapper>(
+                                OutlineHelper.buildSyntheticOutline(codeDocument, codeDocument.getPageCount()));
                     }
 
                     CacheZipUtils.savaJavaCache(outline, getCurrentBook());

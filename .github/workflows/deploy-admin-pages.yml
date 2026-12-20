@@ -1,0 +1,73 @@
+name: Update Encrypted AI Pool
+
+# 2026-12-19: the GitHub Pages admin site was retired - the panel is served from Vercel
+# (https://librera-ai-router.vercel.app/pool-admin.html). This workflow now only publishes
+# the encrypted LBR1 pool envelope to the librera-ai-config release (OTA for all APKs).
+
+on:
+  workflow_dispatch:
+    inputs:
+      encrypted_pool_lbr1:
+        description: 'Необязательно: вставьте зашифрованный пакет LBR1.... из веб-панели для мгновенного обновления облака APK'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  update-ota-pool:
+    name: Update Encrypted OTA Pool (if LBR1 provided)
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.encrypted_pool_lbr1 != '' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate & publish LBR1 AES-256-GCM envelope to librera-ai-config
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          LBR_PAYLOAD: ${{ inputs.encrypted_pool_lbr1 }}
+        run: |
+          python3 - <<'PY'
+          import json, os, sys, urllib.request
+
+          lbr = os.environ.get("LBR_PAYLOAD", "").strip()
+          if not lbr.startswith("LBR1.") or len(lbr) < 40:
+              print("ERROR: Payload must start with 'LBR1.'", file=sys.stderr)
+              sys.exit(1)
+          if "AIza" in lbr:
+              print("ERROR: Refusing unencrypted key!", file=sys.stderr)
+              sys.exit(1)
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          tag = "librera-ai-config"
+          headers = {
+              "Authorization": f"Bearer {os.environ['GITHUB_TOKEN']}",
+              "Accept": "application/vnd.github+json",
+              "Content-Type": "application/json",
+              "User-Agent": "librera-ota-updater"
+          }
+          try:
+              req = urllib.request.Request(f"https://api.github.com/repos/{repo}/releases/tags/{tag}", headers=headers)
+              rel = json.load(urllib.request.urlopen(req))
+              patch_req = urllib.request.Request(
+                  f"https://api.github.com/repos/{repo}/releases/{rel['id']}",
+                  data=json.dumps({"name": "Librera Encrypted Smart AI Pool (OTA)", "body": lbr}).encode(),
+                  headers=headers,
+                  method="PATCH"
+              )
+              urllib.request.urlopen(patch_req)
+              print(f"Successfully updated {tag} release #{rel['id']}!")
+          except Exception:
+              post_req = urllib.request.Request(
+                  f"https://api.github.com/repos/{repo}/releases",
+                  data=json.dumps({
+                      "tag_name": tag,
+                      "name": "Librera Encrypted Smart AI Pool (OTA)",
+                      "prerelease": True,
+                      "body": lbr
+                  }).encode(),
+                  headers=headers,
+                  method="POST"
+              )
+              urllib.request.urlopen(post_req)
+              print(f"Successfully created {tag} release!")
+          PY

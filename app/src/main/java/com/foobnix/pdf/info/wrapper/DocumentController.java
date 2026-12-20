@@ -26,6 +26,7 @@ import androidx.activity.ComponentActivity;
 import androidx.activity.EdgeToEdge;
 import androidx.activity.SystemBarStyle;
 import androidx.core.content.ContextCompat;
+import androidx.core.graphics.ColorUtils;
 import androidx.core.graphics.Insets;
 import androidx.core.view.ViewCompat;
 import androidx.core.view.WindowInsetsCompat;
@@ -92,7 +93,8 @@ public abstract class DocumentController {
             ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE, //onCrop
             ActivityInfo.SCREEN_ORIENTATION_PORTRAIT, //
             ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE, //
-            ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT//
+            ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT, //
+            ActivityInfo.SCREEN_ORIENTATION_FULL_USER//
                                                                     );
 
     public final static List<Integer> orientationTexts = Arrays.asList(//
@@ -101,7 +103,9 @@ public abstract class DocumentController {
             R.string.landscape, //
             R.string.portrait, //
             R.string.landscape_180, //
-            R.string.portrait_180);
+            R.string.portrait_180, //
+            R.string.automatic//
+                    );
 
     protected final Activity activity;
     private final LinkedList<Integer> linkHistory = new LinkedList<Integer>();
@@ -161,7 +165,8 @@ public abstract class DocumentController {
     }
 
     public static int getRotationText() {
-        return orientationTexts.get(orientationIds.indexOf(AppState.get().orientation));
+        int oi = orientationIds.indexOf(AppState.get().orientation);
+        return orientationTexts.get(oi < 0 ? 1 : oi); // unknown saved value -> automatic
     }
 
     public static boolean isEinkOrMode(Context c) {
@@ -230,6 +235,27 @@ public abstract class DocumentController {
         return isReader(a) && AppState.get().fullScreenMode != AppState.FULL_SCREEN_NORMAL && AppState.get().isEditMode;
     }
 
+    private static boolean shouldUseLightSystemBars(final Activity a) {
+        if (isReader(a)) {
+            return AppState.get().isDayNotInvert;
+        }
+        return AppState.get().appTheme == AppState.THEME_LIGHT && !AppState.get().tapPositionTop;
+    }
+
+    public static void syncSystemBarIconContrast(final Activity a) {
+        if (a == null) return;
+        try {
+            boolean light = shouldUseLightSystemBars(a);
+            androidx.core.view.WindowInsetsControllerCompat wic =
+                    androidx.core.view.WindowCompat.getInsetsController(a.getWindow(), a.getWindow().getDecorView());
+            if (wic != null) {
+                wic.setAppearanceLightStatusBars(light);
+                wic.setAppearanceLightNavigationBars(light);
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
     private static void runBarsOverPanels(final Activity a) {
         try {
             a.getWindow().clearFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN);
@@ -237,9 +263,17 @@ public abstract class DocumentController {
             a.getWindow().clearFlags(WindowManager.LayoutParams.FLAG_TRANSLUCENT_STATUS);
 
             final View decorView = a.getWindow().getDecorView();
-            decorView.setSystemUiVisibility(View.SYSTEM_UI_FLAG_LAYOUT_STABLE
-                                                    | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
-                                                    | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN);
+            int flags = View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                    | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                    | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && shouldUseLightSystemBars(a)) {
+                flags |= View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && shouldUseLightSystemBars(a)) {
+                flags |= View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+            }
+            decorView.setSystemUiVisibility(flags);
+            syncSystemBarIconContrast(a);
         } catch (Exception e) {
             LOG.e(e);
         }
@@ -274,9 +308,17 @@ public abstract class DocumentController {
             // The bars come back and the page goes on running under them: the flags that put
             // them away are dropped, the ones the page was laid out under them with are kept.
             final View decorView = a.getWindow().getDecorView();
-            decorView.setSystemUiVisibility(View.SYSTEM_UI_FLAG_LAYOUT_STABLE
-                                                    | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
-                                                    | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN);
+            int flags = View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                    | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                    | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && shouldUseLightSystemBars(a)) {
+                flags |= View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && shouldUseLightSystemBars(a)) {
+                flags |= View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+            }
+            decorView.setSystemUiVisibility(flags);
+            syncSystemBarIconContrast(a);
 
         } catch (Exception e) {
             LOG.e(e);
@@ -418,7 +460,11 @@ public abstract class DocumentController {
     }
 
     public static void applyEdgeToEdge(final Activity a) {
-        applyEdgeToEdge(a, false, TintUtil.color);
+        int barColor = TintUtil.color;
+        if (isReader(a)) {
+            barColor = AppState.get().isDayNotInvert ? Color.parseColor("#FAF7F7") : Color.parseColor("#1D1A1C");
+        }
+        applyEdgeToEdge(a, false, barColor);
     }
 
     public static void applyEdgeToEdge(final Activity a, final boolean underStatusBar) {
@@ -436,15 +482,25 @@ public abstract class DocumentController {
      * kept at all - the chrome below it is painted in the same colour.
      */
     public static void applyEdgeToEdge(final Activity a, final boolean underStatusBar, final int barColor) {
+        final boolean lightStatusBar = ColorUtils.calculateLuminance(barColor) > 0.6;
         if (a instanceof ComponentActivity) {
-            // Both bars clear, with the light icons they always had: the app paints the status
-            // bar's strip itself, and the buttons at the foot get the system's dark scrim
-            // wherever the system draws one.
+            SystemBarStyle statusStyle = lightStatusBar
+                    ? SystemBarStyle.light(Color.TRANSPARENT, Color.TRANSPARENT)
+                    : SystemBarStyle.dark(Color.TRANSPARENT);
             EdgeToEdge.enable((ComponentActivity) a,
-                              SystemBarStyle.dark(Color.TRANSPARENT),
+                              statusStyle,
                               SystemBarStyle.auto(EdgeToEdge.getDefaultLightScrim(),
                                                   EdgeToEdge.getDefaultDarkScrim(),
-                                                  resources -> true));
+                                                  resources -> !lightStatusBar));
+        }
+        try {
+            androidx.core.view.WindowInsetsControllerCompat wic =
+                    androidx.core.view.WindowCompat.getInsetsController(a.getWindow(), a.getWindow().getDecorView());
+            if (wic != null) {
+                wic.setAppearanceLightStatusBars(lightStatusBar);
+                wic.setAppearanceLightNavigationBars(lightStatusBar);
+            }
+        } catch (Exception ignored) {
         }
         View parentParent = a.findViewById(R.id.parentParent);
         View statusBarHack = a.findViewById(R.id.systemBarHack);
@@ -473,8 +529,9 @@ public abstract class DocumentController {
                         statusBarHack.setLayoutParams(statusBarHackLayoutParams);
                     }
                     // With the status bar put away, all the strip still keeps clear of is the
-                    // camera, and that is boxed off in black the way the system used to do it.
-                    statusBarHack.setBackgroundColor(barsShown(a, windowInsets).top > 0 ? barColor : Color.BLACK);
+                    // camera. Painted in the chrome colour it reads as part of the reader; the
+                    // old black box-off left a dead band across the head of every page.
+                    statusBarHack.setBackgroundColor(barColor);
                 }
 
                 if (isReader(a)) {
@@ -568,10 +625,15 @@ public abstract class DocumentController {
 
     public static void doRotation(final Activity a) {
         try {
-            // LOG.d("isSystemAutoRotation isSystemAutoRotation",
-            // Dips.isSystemAutoRotation(a));
-            // LOG.d("isSystemAutoRotation geUserRotation", Dips.geUserRotation(a));
-            a.setRequestedOrientation(AppState.get().orientation);
+            int o = AppState.get().orientation;
+            // SCREEN_ORIENTATION_SENSOR ignores the system rotation lock and keeps
+            // rotating even when the user has disabled auto-rotate. FULL_USER follows
+            // the user's rotation setting: sensor-driven when unlocked, locked when not.
+            if (o == ActivityInfo.SCREEN_ORIENTATION_SENSOR
+                    || o == ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR) {
+                o = ActivityInfo.SCREEN_ORIENTATION_FULL_USER;
+            }
+            a.setRequestedOrientation(o);
         } catch (Exception e) {
             LOG.e(e);
         }
@@ -696,6 +758,22 @@ public abstract class DocumentController {
 
     public CodecDocument getCodecDocument() {
         return null;
+    }
+
+    /**
+     * Word-by-word TTS reading: highlight the word currently being spoken.
+     *
+     * @param page      0-based book page index
+     * @param wordIndex flat index into the page's reading-order word list; -1 clears
+     * @param rect      the word's rectangle in page coordinates (may be null, then
+     *                  the index is used to find the word)
+     */
+    public void highlightTTSWord(final int page, final int wordIndex, final android.graphics.RectF rect) {
+        highlightTTSWord(page, wordIndex, rect, null);
+    }
+
+    public void highlightTTSWord(final int page, final int wordIndex, final android.graphics.RectF rect,
+                                 final java.util.List<android.graphics.RectF> sentenceRects) {
     }
 
     public String getBookmarkText() {

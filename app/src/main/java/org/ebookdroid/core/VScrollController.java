@@ -59,12 +59,21 @@ public class VScrollController extends AbstractScrollController {
 
         final float zoom = getBase().getZoomModel().getZoom();
 
-        final int bottom = lpo != null ? (int) lpo.getBounds(zoom).bottom - height + 120 : 0;
+        final int bottom = lpo != null ? Math.max(0, (int) Math.ceil(lpo.getBounds(zoom).bottom - height)) : 0;
 
-        int right = (int) (width * zoom) - 120;
-        int left = -1 * width + 120;
+        // Below fit-width the page would stick to the left edge with dead space on
+        // the right; pin the horizontal offset so it sits centred instead. Zoomed in,
+        // scrolling works as before (and can still be locked).
+        if (zoom <= 1.001f) {
+            final int centered = Math.round((width * zoom - width) / 2f);
+            return new Rect(centered, 0, centered, bottom);
+        }
 
-        return new Rect(left, -120, right, bottom);
+        final boolean lockHorizontal = com.foobnix.model.AppSP.get().isLocked;
+        final int left = 0;
+        final int right = lockHorizontal ? 0 : Math.max(0, Math.round(width * zoom) - width);
+
+        return new Rect(left, 0, right, bottom);
     }
 
     @Override
@@ -111,7 +120,7 @@ public class VScrollController extends AbstractScrollController {
                 final RectF pageBounds = calcPageBounds(pageAlign, page.getAspectRatio(), width, height);
                 pageBounds.offset(0, heightAccum);
                 page.setBounds(pageBounds);
-                heightAccum += pageBounds.height() + 3;
+                heightAccum += pageBounds.height() + 1;
             }
         } else {
             float heightAccum = changedPage.getBounds(1.0f).top;
@@ -119,8 +128,20 @@ public class VScrollController extends AbstractScrollController {
                 final RectF pageBounds = calcPageBounds(pageAlign, page.getAspectRatio(), width, height);
                 pageBounds.offset(0, heightAccum);
                 page.setBounds(pageBounds);
-                heightAccum += pageBounds.height() + 3;
+                heightAccum += pageBounds.height() + 1;
             }
+        }
+        if ((reason == InvalidateSizeReason.INIT || reason == InvalidateSizeReason.PAGE_LOADED)
+                && base != null && base.getActivity() != null) {
+            base.getActivity().runOnUiThread(new Runnable() {
+                @Override
+                public void run() {
+                    if (getView() != null && getView().getScroller() != null && !getView().getScroller().isFinished()) {
+                        return;
+                    }
+                    com.foobnix.pdf.info.view.ReaderPageFrameHelper.syncReaderFrame(base.getActivity(), null);
+                }
+            });
         }
     }
 

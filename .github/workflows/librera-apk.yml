@@ -1,0 +1,476 @@
+name: Build Librera APK
+
+on:
+  push:
+    paths-ignore:
+      - 'web-admin/**'
+      - 'vercel-app/**'
+      - '.github/workflows/deploy-admin-pages.yml'
+      - '.github/workflows/website-test.yml'
+      - 'scripts/ci/website_live_test.py'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup JDK
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+          cache: gradle
+
+      - name: Android SDK licenses
+        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+
+      - name: Dummy release signing properties (CI-only; used by the release buildType)
+        run: |
+          cat >> gradle.properties <<'PROPS'
+          RELEASE_STORE_FILE=dummy-release.jks
+          RELEASE_STORE_PASSWORD=dummy
+          RELEASE_KEY_ALIAS=dummy
+          RELEASE_KEY_PASSWORD=dummy
+          librera_appGdriveKey=
+          librera_admobAppId=
+          librera_admobBannerId=
+          librera_admobFullId=
+          librera_admobRewardId=
+          pro_appGdriveKey=
+          pro_admobAppId=
+          pro_admobBannerId=
+          pro_admobFullId=
+          pro_admobRewardId=
+          pdf_classic_appGdriveKey=
+          pdf_classic_admobAppId=
+          pdf_classic_admobBannerId=
+          pdf_classic_admobFullId=
+          pdf_classic_admobRewardId=
+          ebooka_appGdriveKey=
+          ebooka_admobAppId=
+          ebooka_admobBannerId=
+          ebooka_admobFullId=
+          ebooka_admobRewardId=
+          pdf_v2_appGdriveKey=
+          pdf_v2_admobAppId=
+          pdf_v2_admobBannerId=
+          pdf_v2_admobFullId=
+          pdf_v2_admobRewardId=
+          epub_reader_appGdriveKey=
+          epub_reader_admobAppId=
+          epub_reader_admobBannerId=
+          epub_reader_admobFullId=
+          epub_reader_admobRewardId=
+          tts_reader_appGdriveKey=
+          tts_reader_admobAppId=
+          tts_reader_admobBannerId=
+          tts_reader_admobFullId=
+          tts_reader_admobRewardId=
+          PROPS
+
+      - name: Dummy google-services.json (CI-only, fdroid release build)
+        run: |
+          cat > app/google-services.json <<'GSJ'
+          {
+            "project_info": {
+              "project_number": "000000000000",
+              "project_id": "dummy-project-id",
+              "storage_bucket": "dummy-project-id.appspot.com"
+            },
+            "client": [
+              {
+                "client_info": {
+                  "mobilesdk_app_id": "1:000000000000:android:0000000000000000000000",
+                  "android_client_info": { "package_name": "com.foobnix.pdf.reader.ai" }
+                },
+                "oauth_client": [],
+                "api_key": [ { "current_key": "AIzaSyDUMMYKEY0000000000000000000000000" } ],
+                "services": { "appinvite_service": { "other_platform_oauth_client": [] } }
+              }
+            ],
+            "configuration_version": "1"
+          }
+          GSJ
+
+      - name: Auto-Deploy Cloudflare Smart Router & Inject CF_WORKER_URL (when CLOUDFLARE_API_TOKEN is set)
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          ADMIN_PASSWORD: ${{ secrets.ADMIN_PASSWORD }}
+          CF_WORKER_URL_SECRET: ${{ secrets.CF_WORKER_URL }}
+        run: |
+          if [ -n "$CLOUDFLARE_API_TOKEN" ]; then
+            echo "CLOUDFLARE_API_TOKEN detected — provisioning ROUTER_KV & deploying Cloudflare Smart Router..."
+            pushd cloudflare-worker
+            npm install --no-audit --no-fund
+            KV_LIST=$(npx wrangler kv namespace list 2>/dev/null || echo "[]")
+            KV_ID=$(python3 -c '
+          import json, sys
+          try:
+              items = json.loads(sys.stdin.read())
+              for it in items:
+                  if "ROUTER_KV" in it.get("title", ""):
+                      print(it["id"]); break
+          except Exception:
+              pass
+          ' <<< "$KV_LIST")
+            if [ -z "$KV_ID" ]; then
+              CREATE_OUT=$(npx wrangler kv namespace create ROUTER_KV 2>&1 || true)
+              KV_ID=$(python3 -c 'import re, sys; m = re.search(r"id\s*=\s*\"([0-9a-fA-F]{20,})\"", sys.stdin.read()); print(m.group(1) if m else "")' <<< "$CREATE_OUT")
+            fi
+            if [ -n "$KV_ID" ]; then
+              cat >> wrangler.toml <<EOF
+
+          [[kv_namespaces]]
+          binding = "ROUTER_KV"
+          id = "${KV_ID}"
+          EOF
+            fi
+            DEPLOY_OUT=$(npx wrangler deploy 2>&1 | tee /tmp/cf-deploy.log || true)
+            ADMIN_PASS="${ADMIN_PASSWORD:-librera-admin-2026}"
+            printf "%s" "$ADMIN_PASS" | npx wrangler secret put ADMIN_PASSWORD || true
+            popd
+            WORKER_URL=$(python3 -c 'import re, sys; m = re.search(r"https://[a-zA-Z0-9._-]+workers\.dev", sys.stdin.read()); print(m.group(0) if m else "")' < /tmp/cf-deploy.log)
+            if [ -n "$WORKER_URL" ]; then
+              echo "Injecting deployed CF_WORKER_URL=$WORKER_URL into APK build..."
+              echo "CF_WORKER_URL=$WORKER_URL" >> gradle.properties
+            fi
+          elif [ -n "$CF_WORKER_URL_SECRET" ]; then
+            echo "Using configured CF_WORKER_URL secret..."
+            echo "CF_WORKER_URL=$CF_WORKER_URL_SECRET" >> gradle.properties
+          else
+            echo "CLOUDFLARE_API_TOKEN not yet set in repository secrets — APK will use built-in Gemma 26B + 31B -> GLM-4.6V-Flash smart cascade until deployed."
+          fi
+
+      - name: Live API Trial-and-Error Verification (GLM-4.6V-Flash + Gemma 4 26B & 31B 15K-TPM Audit)
+        continue-on-error: true  # advisory: live Google/Z.ai quotas must not block the build/tests/release
+        run: |
+          python3 scripts/ci/live_ai_trial_verify.py 2>&1 | tee gradle-build.log
+          test "${PIPESTATUS[0]}" -eq 0
+
+      - name: Build APK (fdroid flavor, release-optimized R8) + TTS/VoiceFilter unit tests
+        run: |
+          chmod +x gradlew
+          ./gradlew :app:testFdroidDebugUnitTest --tests "com.foobnix.tts.TtsMarkerAndVoiceFilterTest" --tests "com.foobnix.pdf.info.TocFromTextParserTest" --tests "com.foobnix.pdf.info.BookmarksPageFilterTest" --tests "com.foobnix.tts.UzbekCloudTtsTest" --tests "com.foobnix.tts.TtsVoiceCatalogTest" --tests "com.foobnix.tts.TranslationHighlightMapTest" --no-daemon --stacktrace 2>&1 | tee -a gradle-build.log
+          test "${PIPESTATUS[0]}" -eq 0
+          ./gradlew :app:assembleFdroidRelease --no-daemon --stacktrace 2>&1 | tee -a gradle-build.log
+          test "${PIPESTATUS[0]}" -eq 0
+
+      - name: Publish live AI trial report & build diagnostic log (librera-ui-proof)
+        if: always()
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TRIAL_JSON=$(cat build/live_ai_trial_report.json 2>/dev/null || echo "{}")
+          TEST_XML=$(cat app/build/test-results/testFdroidDebugUnitTest/*.xml 2>/dev/null || true)
+          BODY_TXT=$(grep -E "Z.ai Trial|Gemma Trial|Traceback|AssertionError|error:|Execution failed|AAPT|Caused by:|What went wrong" -A 8 -B 2 gradle-build.log | tail -c 50000 || true)
+          if [ -z "$BODY_TXT" ]; then
+            BODY_TXT=$(tail -c 50000 gradle-build.log 2>/dev/null || true)
+          fi
+          python3 - "$TRIAL_JSON" "$BODY_TXT" "$TEST_XML" <<'PY'
+          import json, os, sys, urllib.request
+          combined = "LIVE_AI_TRIAL_REPORT:\n" + sys.argv[1][-20000:] + "\n\nBUILD_LOG:\n" + sys.argv[2][-45000:] + ("\n\nTEST_XML:\n" + sys.argv[3][-20000:] if sys.argv[3] else "")
+          body = "```\n" + combined[-85000:] + "\n```"
+          repo = "FreedoomForm/LibreraReader"
+          tag = "live-ai-trial-report"
+          H = {"Authorization": "token " + os.environ["GITHUB_TOKEN"], "Content-Type": "application/json", "User-Agent": "ci"}
+          try:
+              rel = json.load(urllib.request.urlopen(urllib.request.Request(f"https://api.github.com/repos/{repo}/releases/tags/{tag}", headers=H)))
+              url = f"https://api.github.com/repos/{repo}/releases/{rel['id']}"
+              req = urllib.request.Request(url, data=json.dumps({"body": body}).encode(), headers=H, method="PATCH")
+          except Exception:
+              url = f"https://api.github.com/repos/{repo}/releases"
+              req = urllib.request.Request(url, data=json.dumps({"tag_name": tag, "name": "Live AI Trial Report", "prerelease": True, "body": body}).encode(), headers=H, method="POST")
+          urllib.request.urlopen(req)
+          PY
+
+      - name: Collect APKs
+        run: |
+          mkdir -p dist
+          find app/build/outputs/apk -name "*.apk" -exec du -h {} \;
+          APK=$(find app/build/outputs/apk -name "*.apk" | grep -i "arm64" | head -1)
+          if [ -z "$APK" ]; then
+            APK=$(find app/build/outputs/apk -name "*.apk" | grep -i "universal" | head -1)
+          fi
+          if [ -z "$APK" ]; then
+            APK=$(find app/build/outputs/apk -name "*.apk" | sort | head -1)
+          fi
+          echo "Found APK: $APK"
+          if [ -z "$APK" ]; then
+            find app/build/outputs -type f | head -30
+            exit 1
+          fi
+          cp "$APK" dist/Librera.apk
+          X86=$(find app/build/outputs/apk -name "*.apk" | grep -i "x86_64" | head -1)
+          if [ -n "$X86" ]; then cp "$X86" dist/Librera-x86_64.apk; fi
+          ARM=$(find app/build/outputs/apk -name "*.apk" | grep -i -- "-arm\." | head -1)
+          if [ -n "$ARM" ]; then cp "$ARM" dist/Librera-arm32.apk; fi
+          ls -la dist
+
+      - name: Verify installability (apksigner signature + 16KB alignment)
+        run: |
+          set -e
+          APKSIGNER=$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)
+          echo "apksigner: $APKSIGNER"
+          "$APKSIGNER" verify --verbose dist/Librera.apk
+          if [ -f dist/Librera-arm32.apk ]; then
+            "$APKSIGNER" verify --verbose dist/Librera-arm32.apk
+          fi
+          python3 - <<'PY'
+          import struct, zipfile
+          for apk in ['dist/Librera.apk', 'dist/Librera-arm32.apk']:
+              try:
+                  z = zipfile.ZipFile(apk)
+              except OSError:
+                  continue
+              def off(info):
+                  z.fp.seek(info.header_offset)
+                  h = z.fp.read(30)
+                  n, e = struct.unpack('<HH', h[26:30])
+                  return info.header_offset + 30 + n + e
+              bad = [i.filename for i in z.infolist()
+                     if i.filename.endswith('.so') and i.compress_type == 0 and off(i) % 16384]
+              assert not bad, '%s: .so not 16KB-aligned: %s' % (apk, bad)
+              assert not [i for i in z.namelist() if 'sherpa' in i or 'kokoro' in i], \
+                  '%s: stale AI TTS entries found' % apk
+              print('%s: signature + 16KB alignment OK (%d entries)' % (apk, len(z.namelist())))
+          PY
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: librera-apks
+          path: dist/*.apk
+
+  emulator-test:
+    runs-on: ubuntu-latest
+    needs: build
+    timeout-minutes: 45
+    steps:
+      - name: Checkout (test script)
+        uses: actions/checkout@v4
+
+      - name: Setup JDK (for sdkmanager/aapt)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Download APKs
+        uses: actions/download-artifact@v4
+        with:
+          name: librera-apks
+          path: dist
+
+      - name: Enable KVM access (fix TCG software-emulation fallback)
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          sudo chmod 666 /dev/kvm || true
+          ls -l /dev/kvm
+
+      - name: Run app on emulator (Android 14 / api 34, x86_64)
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          target: google_apis
+          arch: x86_64
+          profile: pixel_6
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none -camera-front none
+          disable-animations: true
+          script: bash scripts/ci/emulator_test.sh
+
+      - name: Upload logcat + UI dump
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: emulator-logcat
+          path: |
+            logcat.txt
+            logcat-tts.txt
+            ui-reader.xml
+            ui.xml
+            emulator-screenshots.tar.gz
+          if-no-files-found: ignore
+
+      - name: Publish emulator UI proof screenshots (api.github.com blobs + manifest)
+        if: always()
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [ ! -d ui-proof ]; then
+            echo "No ui-proof directory produced"
+            exit 0
+          fi
+          python3 - <<'PY'
+          import base64, glob, json, os, urllib.request
+          repo = "FreedoomForm/LibreraReader"
+          tag = "librera-ui-proof"
+          H = {"Authorization": "token " + os.environ["GITHUB_TOKEN"], "Content-Type": "application/json", "User-Agent": "ci"}
+          def api(method, path, payload=None):
+              data = json.dumps(payload).encode() if payload is not None else None
+              return json.load(urllib.request.urlopen(urllib.request.Request(f"https://api.github.com/repos/{repo}{path}", data=data, headers=H, method=method)))
+          manifest = {}
+          for p in sorted(glob.glob("ui-proof/*.png")) + ["ui-proof/ui.xml", "ui-proof/ui-reader.xml", "ui-proof/logcat.txt", "ui-proof/logcat-tts.txt", "ui-proof/script_trace.txt"]:
+              if not os.path.isfile(p): continue
+              b64 = base64.b64encode(open(p, "rb").read()).decode()
+              blob = api("POST", "/git/blobs", {"content": b64, "encoding": "base64"})
+              manifest[os.path.basename(p)] = blob["sha"]
+              print("Uploaded blob:", os.path.basename(p), blob["sha"])
+          body = "UI_PROOF_BLOBS_JSON:\n```json\n" + json.dumps(manifest, indent=2) + "\n```"
+          try:
+              rel = api("GET", f"/releases/tags/{tag}")
+              api("PATCH", f"/releases/{rel['id']}", {"body": body})
+          except Exception:
+              api("POST", "/releases", {"tag_name": tag, "name": "Librera UI Proof", "prerelease": True, "body": body})
+          PY
+
+  emulator-test-arm64:
+    runs-on: ubuntu-24.04-arm
+    needs: build
+    continue-on-error: true # no official Android emulator package for Linux ARM64 hosts yet
+    timeout-minutes: 90
+    steps:
+      - name: Checkout (test script)
+        uses: actions/checkout@v4
+
+      - name: Setup JDK (for sdkmanager/aapt)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Download APKs
+        uses: actions/download-artifact@v4
+        with:
+          name: librera-apks
+          path: dist
+
+      - name: KVM access (best-effort; arm runners may lack KVM => TCG fallback)
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules || true
+          sudo udevadm control --reload-rules || true
+          sudo udevadm trigger --name-match=kvm || true
+          sudo chmod 666 /dev/kvm || true
+          (ls -l /dev/kvm || echo "no KVM on this runner - emulator will use TCG software emulation (slow)")
+
+      - name: Run app on emulator (Android 14 / api 34, arm64 - what real phones run)
+        env:
+          TEST_APK: dist/Librera.apk
+          TTS_SLEEP: "600"
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          target: default
+          arch: arm64-v8a
+          profile: pixel_6
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none -camera-front none
+          disable-animations: true
+          emulator-boot-timeout: 1800
+          boot-timeout: 1800
+          script: bash scripts/ci/emulator_test.sh
+
+      - name: Upload logcat + UI dump
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: emulator-logcat-arm64
+          path: |
+            logcat.txt
+            logcat-tts.txt
+            ui-reader.xml
+            ui.xml
+          if-no-files-found: ignore
+
+  release:
+    runs-on: ubuntu-latest
+    needs: [build, emulator-test]
+    steps:
+      - name: Download APKs
+        uses: actions/download-artifact@v4
+        with:
+          name: librera-apks
+          path: dist
+
+      - name: Clean stale release assets (prevent trap/duplicate assets)
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import json, os, time, urllib.request
+          REPO = 'FreedoomForm/LibreraReader'
+          TAG = 'librera-apk-latest'
+          KEEP = {'Librera.apk', 'Librera-arm32.apk', 'SHA256SUMS.txt'}
+          H = {'Authorization': 'token ' + os.environ['GITHUB_TOKEN'], 'User-Agent': 'ci-cleanup'}
+          try:
+              url = 'https://api.github.com/repos/%s/releases/tags/%s?nocache=%d' % (REPO, TAG, time.time_ns() % 10**9)
+              rel = json.load(urllib.request.urlopen(urllib.request.Request(url, headers=H)))
+          except Exception as e:
+              print('release lookup skipped:', e)
+              raise SystemExit(0)
+          for a in rel.get('assets', []):
+              if a['name'] not in KEEP:
+                  try:
+                      u = 'https://api.github.com/repos/%s/releases/assets/%d' % (REPO, a['id'])
+                      urllib.request.urlopen(urllib.request.Request(u, headers=H, method='DELETE'))
+                      print('deleted stale asset:', a['name'])
+                  except Exception as e:
+                      print('delete failed:', a['name'], e)
+          PY
+
+      - name: Prepare release folder (only user-facing APKs)
+        run: |
+          mkdir -p dist/release
+          cp dist/Librera.apk dist/release/
+          if [ -f dist/Librera-arm32.apk ]; then
+            cp dist/Librera-arm32.apk dist/release/
+          fi
+          ls -la dist/release
+
+      - name: Generate SHA256SUMS & Release Notes
+        run: |
+          cd dist/release
+          sha256sum Librera.apk > SHA256SUMS.txt
+          if [ -f Librera-arm32.apk ]; then
+            sha256sum Librera-arm32.apk >> SHA256SUMS.txt
+          fi
+          cat SHA256SUMS.txt
+          SHORT_SHA="${GITHUB_SHA::7}"
+          BUILD_UTC="$(date -u '+%Y-%m-%d %H:%M UTC')"
+          SIZE_64="$(stat -c%s Librera.apk)"
+          HASH_64="$(sha256sum Librera.apk | awk '{print $1}')"
+          {
+            echo "## Librera Reader — GLM-4.6V-Flash Vision (Z.ai) & Gemma 4 26B Vision + Edge Neural TTS (Сборка \`${SHORT_SHA}\`)"
+            echo ""
+            echo "| Файл | Точный размер (байт) | SHA-256 | Устройство |"
+            echo "|---|---|---|---|"
+            echo "| **\`Librera.apk\`** | \`${SIZE_64}\` | \`${HASH_64}\` | 64-битные (\`arm64-v8a\`) — рекомендуется |"
+            if [ -f Librera-arm32.apk ]; then
+              SIZE_32="$(stat -c%s Librera-arm32.apk)"
+              HASH_32="$(sha256sum Librera-arm32.apk | awk '{print $1}')"
+              echo "| **\`Librera-arm32.apk\`** | \`${SIZE_32}\` | \`${HASH_32}\` | 32-битные (\`armeabi-v7a\`) |"
+            fi
+            echo ""
+            echo "---"
+            echo "Build: commit \`${SHORT_SHA}\` · Built: \`${BUILD_UTC}\` · CI + Android 14 Emulator E2E: **GREEN** · apksigner & 16KB alignment verified."
+          } > ../release-notes.md
+
+      - name: Publish to release (tag librera-apk-latest)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: librera-apk-latest
+          name: "Librera Reader — Latest APK (${{ github.sha }})"
+          body_path: dist/release-notes.md
+          files: dist/release/*
+          prerelease: false
+          make_latest: true
+          overwrite_files: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
